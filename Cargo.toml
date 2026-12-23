@@ -1,5 +1,5 @@
 [package]
-name = "bitchat-tui"
+name = "bitchat-an"
 version = "0.1.0"
 edition = "2021"
 description = "A terminal user interface (TUI) chat application using Bluetooth and modern cryptography."
@@ -9,7 +9,7 @@ homepage = "https://github.com/vaibhav-mattoo/bitchat-tui"
 repository = "https://github.com/vaibhav-mattoo/bitchat-tui"
 
 [[bin]]
-name = "bitchat-tui"
+name = "bitchat-an"
 path = "src/main.rs"
 
 [dependencies]
