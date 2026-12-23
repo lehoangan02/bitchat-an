@@ -50,3 +50,11 @@ generic-array = "0.14"
 # Platform-specific dependencies for Linux builds
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = { version = "0.9", features = ["vendored"] } 
+
+# Peripheral (advertising) role for `--host`
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ble-peripheral-rust = "0.2.0"
+
+# Local copy with a fix for a panic on repeated service discovery
+[patch.crates-io]
+btleplug = { path = "vendor/btleplug" }

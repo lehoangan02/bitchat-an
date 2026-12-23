@@ -1,7 +1,7 @@
 use rand::Rng;
 use std::time::Duration;
 use tokio::time;
-use btleplug::api::{Peripheral, WriteType};
+use btleplug::api::WriteType;
 use crate::{MessageType, create_bitchat_packet, parse_bitchat_packet, debug_full_println};
 
 // Match Swift's fragment size limit: 500 bytes per fragment
@@ -127,18 +127,19 @@ pub fn create_fragment_packet(sender_id: &str, fragment: Fragment) -> Vec<u8> {
 // Enable fragmentation to match Swift's 500-byte threshold
 // This fixes the issue where messages disappear after a certain length
 pub fn should_fragment(packet_data: &[u8]) -> bool {
-    packet_data.len() > 500  // Fragment complete packets larger than 500 bytes
+    let _ = packet_data;
+    false // `link.rs` splits long packets; protocol-level fragments are no longer sent
 } 
 
 // Swift-compatible packet sending with automatic fragmentation
 pub async fn send_packet_with_fragmentation(
-    peripheral: &btleplug::platform::Peripheral,
+    peripheral: &crate::link::Link,
     cmd_char: &btleplug::api::Characteristic,
     packet: Vec<u8>,
     my_peer_id: &str
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Swift's logic: if packet > 500 bytes, fragment it
-    if packet.len() > 500 {
+    if should_fragment(&packet) {
         debug_full_println!("[DEBUG] ==================== FRAGMENTATION START ====================");
         debug_full_println!("[DEBUG] Original packet size: {} bytes", packet.len());
         debug_full_println!("[DEBUG] Original packet hex (first 64 bytes): {}", hex::encode(&packet[..std::cmp::min(64, packet.len())]));

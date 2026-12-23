@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use btleplug::api::{WriteType, Peripheral as _};
-use btleplug::platform::Peripheral;
+use btleplug::api::WriteType;
+use crate::link::Link as Peripheral;
 use tokio::sync::mpsc;
 use sha2::{Sha256, Digest};
 use chrono;

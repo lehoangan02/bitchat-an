@@ -1,6 +1,6 @@
 use bloomfilter::Bloom;
-use btleplug::api::{Peripheral as _, WriteType};
-use btleplug::platform::Peripheral;
+use btleplug::api::WriteType;
+use crate::link::Link as Peripheral;
 use chrono;
 use hex;
 use rand::Rng;

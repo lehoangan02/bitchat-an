@@ -1,5 +1,6 @@
 use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Manager, Peripheral};
+use link::Link;
 
 use tokio::sync::mpsc;
 use tokio::time::{self, Duration};
@@ -50,6 +51,7 @@ mod packet_delivery;
 mod command_handling;
 mod message_handlers;
 mod notification_handlers;
+mod link;
 mod binary_protocol_utils;
 mod binary_encoding;
 mod noise_protocol;
@@ -86,6 +88,19 @@ use crate::notification_handlers::{handle_handshake_request_message};
 
 // This function now takes a UI channel sender to direct its output.
 // It still reads from stdin directly but sends user input over its own channel.
+async fn connect(ui_tx: mpsc::Sender<String>) -> Result<Link, Box<dyn std::error::Error + Send + Sync>> {
+    if !std::env::args().any(|arg| arg == "--host") {
+        return Ok(Link::Central(setup_bluetooth_connection(ui_tx).await?));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        ui_tx.send("\x1b[90m» Advertising bitchat service, waiting for a device to connect...\x1b[0m\n".to_string()).await?;
+        Ok(Link::Host(link::host::Host::start(ui_tx).await?))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err("--host is only supported on macOS and Linux".into())
+}
+
 async fn setup_bluetooth_connection(ui_tx: mpsc::Sender<String>) -> Result<Peripheral, Box<dyn std::error::Error + Send + Sync>> {
     let manager = Manager::new().await?;
     let adapters = manager.adapters().await?;
@@ -114,43 +129,35 @@ async fn setup_bluetooth_connection(ui_tx: mpsc::Sender<String>) -> Result<Perip
         ui_tx.send("[1] Scanning for bitchat service...\n".to_string()).await.map_err(|e| e.to_string())?;
     }
     
-    let start_time = std::time::Instant::now();
-    let timeout_duration = Duration::from_secs(15);
-    
-    let peripheral = loop {
-        if let Some(p) = find_peripheral(&adapter).await? {
+    // CoreBluetooth can keep listing a host that has since restarted, and connecting to it
+    // never returns. So try every candidate, with a time limit, until one answers.
+    let mut scan_started = std::time::Instant::now();
+    let peripheral = 'search: loop {
+        for p in find_peripherals(&adapter).await? {
             ui_tx.send("\x1b[90m» Found bitchat service! Connecting...\x1b[0m\n".to_string()).await.map_err(|e| e.to_string())?;
-            if unsafe { DEBUG_LEVEL } >= DebugLevel::Basic {
-                ui_tx.send("[1] Match Found! Connecting...\n".to_string()).await.map_err(|e| e.to_string())?;
+            let attempt = async {
+                p.connect().await?;
+                p.discover_services().await?;
+                Ok::<_, btleplug::Error>(p.characteristics().iter().any(|c| c.uuid == BITCHAT_CHARACTERISTIC_UUID))
+            };
+            let outcome = time::timeout(Duration::from_secs(8), attempt).await;
+            if std::env::var_os("BITCHAT_TRACE").is_some() {
+                ui_tx.send(format!("trace {} {:?}\n", p.id(), outcome)).await.map_err(|e| e.to_string())?;
             }
-            adapter.stop_scan().await?;
-            break p;
+            if matches!(outcome, Ok(Ok(true))) {
+                break 'search p;
+            }
+            let _ = time::timeout(Duration::from_secs(2), p.disconnect()).await;
         }
-        
-        // Check if we've exceeded the timeout
-        if start_time.elapsed() >= timeout_duration {
-            adapter.stop_scan().await?;
-            let error_message = [
-                "\n\x1b[91m❌ No BitChat service found\x1b[0m",
-                "\x1b[90mScan timed out after 15 seconds.\x1b[0m",
-                "\x1b[90mPlease check:\x1b[0m",
-                "\x1b[90m  • Another device is running BitChat\x1b[0m",
-                "\x1b[90m  • Bluetooth is enabled on both devices\x1b[0m",
-                "\x1b[90m  • You're within Bluetooth range\x1b[0m",
-                "\x1b[90m  • The other device is advertising the BitChat service\x1b[0m",
-            ].join("\n");
-            ui_tx.send(error_message).await.map_err(|e| e.to_string())?;
-            return Err("No BitChat service found within 30 seconds.".into());
+        // Now and then start the scan afresh, so that restarted hosts are picked up.
+        if scan_started.elapsed() >= Duration::from_secs(10) {
+            let _ = adapter.stop_scan().await;
+            adapter.start_scan(ScanFilter::default()).await?;
+            scan_started = std::time::Instant::now();
         }
-        
-        time::sleep(Duration::from_secs(1)).await;
+        time::sleep(Duration::from_millis(500)).await;
     };
-
-    if let Err(e) = peripheral.connect().await {
-        let error_message = format!("\n\x1b[91m❌ Connection failed\x1b[0m\n\x1b[90mReason: {}\x1b[0m\n\x1b[90mPlease check:\x1b[0m\n\x1b[90m  • Bluetooth is enabled\x1b[0m\n\x1b[90m  •  The other device is running BitChat\x1b[0m\n\x1b[90m •  You're within range\x1b[0m\n\n\x1b[90mTry running the command again.\x1b[0m\n", e);
-        ui_tx.send(error_message).await.map_err(|e| e.to_string())?;
-        return Err(format!("Connection failed: {}", e).into());
-    }
+    adapter.stop_scan().await?;
 
     Ok(peripheral)
 }
@@ -174,7 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn Bluetooth connection setup in the background
     let ui_tx_clone = ui_tx.clone();
     let mut bt_handle = Some(tokio::spawn(async move {
-        match setup_bluetooth_connection(ui_tx_clone.clone()).await {
+        match connect(ui_tx_clone.clone()).await {
             Ok(peripheral) => {
                 let _ = ui_tx_clone.send("__CONNECTED__".to_string()).await;
                 Ok(peripheral)
@@ -187,7 +194,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
 
     // State for after connection
-    let mut peripheral: Option<Peripheral> = None;
+    let mut peripheral: Option<Link> = None;
     let mut notification_stream = None;
     let mut _characteristics = None;
     let mut cmd_char = None;
@@ -197,7 +204,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut nickname = String::new();
     let mut encryption_service = None;
     let mut _key_exchange_payload = None;
-    let mut _key_exchange_packet = None;
+    let mut _key_exchange_packet: Option<Vec<u8>> = None;
     let mut peers: Option<Arc<Mutex<HashMap<String, Peer>>>> = None;
     let mut bloom: Option<Bloom<String>> = None;
     let mut fragment_collector: Option<FragmentCollector> = None;
@@ -217,7 +224,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut last_tick = std::time::Instant::now();
     let tick_rate = StdDuration::from_millis(100);
+    let mut last_link_check = std::time::Instant::now();
     'mainloop: loop {
+        // Reconnect by itself if the link drops.
+        if post_connect_initialized && last_link_check.elapsed() >= StdDuration::from_secs(2) {
+            last_link_check = std::time::Instant::now();
+            if let (Some(link), Some(cmd)) = (&peripheral, &cmd_char) {
+                if !link.is_alive(cmd).await {
+                    app.connected = false;
+                    app.phase = TuiPhase::Connecting;
+                    app.pending_connection_retry = true;
+                    link.disconnect().await;
+                }
+            }
+        }
+
         // 1. Handle UI messages
         while let Ok(msg) = ui_rx.try_recv() {
             if msg == "__CONNECTED__" {
@@ -227,6 +248,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Ok(Ok(periph)) = bt_handle.take().unwrap().await {
                         peripheral = Some(periph);
                     }
+                }
+            } else if msg == "__PEER_SUBSCRIBED__" {
+                // A device joined (or rejoined) after startup: introduce ourselves again.
+                if let (Some(peripheral), Some(cmd_char), Some(key_exchange)) = (peripheral.as_ref(), cmd_char.as_ref(), _key_exchange_packet.as_ref()) {
+                    let _ = peripheral.write(cmd_char, key_exchange, WriteType::WithoutResponse).await;
+                    let announce_packet = create_bitchat_packet(&my_peer_id, MessageType::Announce, nickname.as_bytes().to_vec());
+                    let _ = peripheral.write(cmd_char, &announce_packet, WriteType::WithoutResponse).await;
                 }
             } else if msg.starts_with("__ERROR__") {
                 let err = msg.trim_start_matches("__ERROR__").to_string();
@@ -252,7 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // All the rest of the state initialization from the old main goes here
                 // ...
                 // Generate peer_id, load state, etc.
-                let mut peer_id_bytes = [0u8; 4];
+                let mut peer_id_bytes = [0u8; 8];
                 rand::thread_rng().fill(&mut peer_id_bytes);
                 my_peer_id = hex::encode(&peer_id_bytes);
                 app_state = Some(saved_state.clone());
@@ -605,7 +633,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Spawn new Bluetooth connection setup
             let ui_tx_clone = ui_tx.clone();
             bt_handle = Some(tokio::spawn(async move {
-                match setup_bluetooth_connection(ui_tx_clone.clone()).await {
+                match connect(ui_tx_clone.clone()).await {
                     Ok(peripheral) => {
                         let _ = ui_tx_clone.send("__CONNECTED__".to_string()).await;
                         Ok(peripheral)
@@ -779,18 +807,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         last_tick = std::time::Instant::now();
     }
+    if let Some(link) = &peripheral {
+        link.disconnect().await;
+    }
     // Restore the terminal
     tui_mod::restore().expect("Failed to restore terminal");
     Ok(())
 }
 
-async fn find_peripheral(adapter: &btleplug::platform::Adapter) -> Result<Option<Peripheral>, btleplug::Error> {
+async fn find_peripherals(adapter: &btleplug::platform::Adapter) -> Result<Vec<Peripheral>, btleplug::Error> {
+    let mut found = Vec::new();
     for p in adapter.peripherals().await? {
         if let Ok(Some(properties)) = p.properties().await {
-            if properties.services.contains(&BITCHAT_SERVICE_UUID) { return Ok(Some(p)); }
+            if properties.services.contains(&BITCHAT_SERVICE_UUID) { found.push(p); }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 #[cfg(test)]

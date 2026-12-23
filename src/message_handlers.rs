@@ -11,8 +11,8 @@ use crate::payload_handling::{
     create_bitchat_message_payload_full, create_encrypted_channel_message_payload,
 };
 use crate::terminal_ux::{format_message_display, ChatContext};
-use btleplug::api::{Peripheral, WriteType};
-use btleplug::platform::Peripheral as PlatformPeripheral;
+use btleplug::api::WriteType;
+use crate::link::Link as PlatformPeripheral;
 use chrono::Local;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -23,7 +23,7 @@ pub async fn handle_private_dm_message(
     message: &str,
     target_peer_id: &str,
     noise_session_manager: &mut Option<NoiseSessionManager>,
-    peripheral: &impl btleplug::api::Peripheral,
+    peripheral: &crate::link::Link,
     cmd_char: &btleplug::api::Characteristic,
     my_peer_id: &str,
     ui_tx: mpsc::Sender<String>,
@@ -571,16 +571,4 @@ pub async fn handle_regular_message(
             .await;
     }
 
-    let timestamp = Local::now();
-    let display = format_message_display(
-        timestamp,
-        nickname,
-        line,
-        false,
-        current_channel.is_some(),
-        current_channel.as_deref(),
-        None,
-        nickname,
-    );
-    let _ = ui_tx.send(format!("\x1b[1A\r\x1b[K{}\n", display)).await;
 }

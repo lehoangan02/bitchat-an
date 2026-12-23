@@ -26,33 +26,15 @@ fn write_packet_debug_log(message: &str) {
     }
 }
 
-// Remove PKCS#7 padding from data (matching Swift's MessagePadding.unpad)
-fn unpad_message(data: &[u8]) -> Vec<u8> {
-    if data.is_empty() {
-        return data.to_vec();
-    }
-
-    // Last byte tells us how much padding to remove
-    let padding_length = data[data.len() - 1] as usize;
-
-    // Validate padding
-    if padding_length == 0 || padding_length > data.len() || padding_length > 255 {
-        return data.to_vec();
-    }
-
-    // Remove padding
-    let unpadded_len = data.len() - padding_length;
-    data[..unpadded_len].to_vec()
-}
-
 pub fn parse_bitchat_packet(data: &[u8]) -> Result<BitchatPacket, &'static str> {
     write_packet_debug_log(&format!(
         "Starting packet parsing, data length: {}",
         data.len()
     ));
 
-    // Remove padding first (matching Swift's MessagePadding.unpad)
-    let unpadded_data = unpad_message(data);
+    // The header carries every length, so any padding after the packet is simply ignored.
+    // Stripping it by the last byte corrupted packets that had none.
+    let unpadded_data = data;
     write_packet_debug_log(&format!(
         "After unpadding, data length: {}",
         unpadded_data.len()
